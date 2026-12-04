@@ -5,6 +5,7 @@ param(
     [string]$Description = '',
     [switch]$GeneralReport,
     [switch]$FromTaskEnvironment,
+    [switch]$WorkingTree,
     [string]$ConfigPath = '',
     [string]$OutputDirectory = ''
 )
@@ -15,6 +16,10 @@ if ($FromTaskEnvironment) {
     $NewTag = $env:CODEDIFF_NEW
     $ReferencePaths = [string]$env:CODEDIFF_REFERENCES
     $Description = [string]$env:CODEDIFF_DESCRIPTION
+    $GeneralReport = $true
+}
+if ($WorkingTree) {
+    $NewTag = 'WORKTREE'
     $GeneralReport = $true
 }
 if ($OldTag -ne 'JOKI_T1010_PIGPIO' -or $NewTag -ne 'JOKI_T1011_PIPES' -or $ReferencePaths -or $Description) {
@@ -42,9 +47,10 @@ if ($ConfigPath) {
     $GeneralReport = $true
 }
 $scopeLabel = ($extensions | ForEach-Object { '*' + $_ }) -join ';'
+$extensionPattern = '(?:' + (($extensions | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
 if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw "Repository not found: $root" }
 if ($OutputDirectory) { $outputDir = [System.IO.Path]::GetFullPath($OutputDirectory) }
-foreach ($revision in @($OldTag, $NewTag)) {
+foreach ($revision in @($OldTag, $(if ($WorkingTree) { $OldTag } else { $NewTag }))) {
     if ($revision -notmatch '^[A-Za-z0-9][A-Za-z0-9_./~^{}@+\-]*$') { throw "Invalid Git revision: $revision" }
 }
 $safeOld = $OldTag -replace '[^A-Za-z0-9_.-]', '_'
@@ -56,7 +62,7 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $references = @()
 $fileCommitMessages = @{}
 
-function Get-GitText([string[]]$Arguments) {
+function Get-GitText([string[]]$Arguments, [int[]]$AllowedExitCodes = @(0)) {
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = 'git'
     $start.WorkingDirectory = $root
@@ -69,7 +75,7 @@ function Get-GitText([string[]]$Arguments) {
     $text = $process.StandardOutput.ReadToEnd()
     $errorText = $process.StandardError.ReadToEnd()
     $process.WaitForExit()
-    if ($process.ExitCode -ne 0) { throw $errorText }
+    if ($process.ExitCode -notin $AllowedExitCodes) { throw $errorText }
     return $text.Replace("`r`n", "`n")
 }
 
@@ -300,7 +306,7 @@ function Get-Reason([string]$Path, [string]$Code) {
 }
 
 $oldCommit = (Get-GitText @('rev-parse','--verify','--end-of-options', "$OldTag^{commit}")).Trim()
-$newCommit = (Get-GitText @('rev-parse','--verify','--end-of-options', "$NewTag^{commit}")).Trim()
+$newCommit = if ($WorkingTree) { 'WORKTREE' } else { (Get-GitText @('rev-parse','--verify','--end-of-options', "$NewTag^{commit}")).Trim() }
 foreach ($referencePath in $ReferencePaths.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries)) {
     $candidate = $referencePath.Trim().Trim('"')
     if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $root $candidate }
@@ -319,7 +325,19 @@ foreach ($referencePath in $ReferencePaths.Split(';', [System.StringSplitOptions
     if (-not $referenceText.Trim()) { throw "Reference has no extractable text: $candidate" }
     $references += [pscustomobject]@{Id=('R{0:d2}' -f ($references.Count + 1));Path=$resolved.FullName;Text=$referenceText;Hash=(Get-FileHash -LiteralPath $resolved.FullName -Algorithm SHA256).Hash}
 }
-$stats = Get-GitText @('-c','core.quotepath=false','diff','--no-renames','--numstat',$oldCommit,$newCommit)
+$untrackedPaths = @()
+if ($WorkingTree) {
+    $stats = Get-GitText @('-c','core.quotepath=false','diff','--no-renames','--numstat',$oldCommit)
+    $untrackedOutput = Get-GitText @('ls-files','--others','--exclude-standard')
+    $untrackedPaths = @($untrackedOutput.Split([char]10) | Where-Object { $_ -and $_ -match $extensionPattern })
+    foreach ($untrackedPath in $untrackedPaths) {
+        $untrackedText = [System.IO.File]::ReadAllText((Join-Path $root $untrackedPath), $utf8).Replace("`r`n", "`n")
+        $lineCount = if ($untrackedText.Length -eq 0) { 0 } else { [regex]::Matches($untrackedText, "`n").Count + $(if ($untrackedText.EndsWith("`n")) { 0 } else { 1 }) }
+        $stats += "$lineCount`t0`t$untrackedPath`n"
+    }
+} else {
+    $stats = Get-GitText @('-c','core.quotepath=false','diff','--no-renames','--numstat',$oldCommit,$newCommit)
+}
 $document = New-Object System.Xml.XmlDocument
 $document.PreserveWhitespace = $true
 $report = $document.CreateElement('sourceDiffReport')
@@ -334,18 +352,30 @@ foreach ($stat in ($stats.TrimEnd().Split([char]10))) {
     if (-not $stat) { continue }
     $columns = $stat.Split([char]9)
     if ($columns.Count -ne 3) { throw "Unexpected numstat: $stat" }
-    if ([IO.Path]::GetExtension($columns[2]) -notin $extensions) { continue }
+    if ($columns[2] -notmatch $extensionPattern) { continue }
     $fileIndex++
     $path = $columns[2]
-    if ($GeneralReport) {
+    if ($GeneralReport -and -not $WorkingTree) {
         $fileCommitMessages[$path] = (Get-GitText @('log','--format=%h %s',"${oldCommit}..${newCommit}",'--',$path)).Trim() -replace '\n', ' | '
     }
     $fileId = 'f{0:d2}' -f $fileIndex
     $file = $document.CreateElement('file')
     foreach ($entry in @{id=$fileId;path=$path;added=$columns[0];deleted=$columns[1]}.GetEnumerator()) { $file.SetAttribute($entry.Key, $entry.Value) }
     [void]$report.AppendChild($file)
-    $diff = Get-GitText @('-c','core.quotepath=false','diff','--no-ext-diff','--no-textconv','--no-renames','--unified=5',$oldCommit,$newCommit,'--',$path)
-    $file.SetAttribute('status', $(if ($diff -match '(?m)^deleted file mode') { 'geloescht' } elseif ($diff -match '(?m)^new file mode') { 'neu' } else { 'geaendert' }))
+    $isUntracked = $WorkingTree -and ($path -in $untrackedPaths)
+    if ($isUntracked) {
+        $emptyFile = [System.IO.Path]::GetTempFileName()
+        try {
+            $diff = Get-GitText @('-c','core.quotepath=false','diff','--no-index','--no-ext-diff','--no-textconv','--unified=5',$emptyFile,(Join-Path $root $path)) @(0,1)
+        } finally {
+            Remove-Item -LiteralPath $emptyFile -Force -ErrorAction SilentlyContinue
+        }
+    } elseif ($WorkingTree) {
+        $diff = Get-GitText @('-c','core.quotepath=false','diff','--no-ext-diff','--no-textconv','--no-renames','--unified=5',$oldCommit,'--',$path)
+    } else {
+        $diff = Get-GitText @('-c','core.quotepath=false','diff','--no-ext-diff','--no-textconv','--no-renames','--unified=5',$oldCommit,$newCommit,'--',$path)
+    }
+    $file.SetAttribute('status', $(if ($isUntracked -or $diff -match '(?m)^new file mode') { 'neu' } elseif ($diff -match '(?m)^deleted file mode') { 'geloescht' } else { 'geaendert' }))
     if ($columns[0] -eq '-') {
         $file.SetAttribute('binary','true')
         $file.SetAttribute('reason',(Get-Reason $path ''))
@@ -356,7 +386,11 @@ foreach ($stat in ($stats.TrimEnd().Split([char]10))) {
     foreach ($side in @('old','new')) {
         $tag = if ($side -eq 'old') { $oldCommit } else { $newCommit }
         if (($side -eq 'old' -and $file.status -eq 'neu') -or ($side -eq 'new' -and $file.status -eq 'geloescht')) { continue }
-        $source = Get-GitText @('show', "${tag}:$path")
+        if ($WorkingTree -and $side -eq 'new') {
+            $source = [System.IO.File]::ReadAllText((Join-Path $root $path), $utf8).Replace("`r`n", "`n")
+        } else {
+            $source = Get-GitText @('show', "${tag}:$path")
+        }
         $highlighted["$fileId-$side"] = Get-HighlightedLines $source $path
     }
     $hunk = $null
@@ -517,7 +551,13 @@ if ($GeneralReport) {
     $rendered = [regex]::Replace($rendered, '<p class="notice">Der Tagname PIPES[\s\S]*?</p>', '')
     $rendered = $rendered.Replace('3 Bezug zum Abnahmebericht','3 Referenzen und Aenderungsgrund').Replace('dokumentierter Diff mit Abnahmebezug, keine neue Freigabe','automatisch erzeugter Diff, fachliche Pruefung erforderlich')
     $rendered = $rendered.Replace('RasPiAutomation | Source-Diff T1010 zu T1011', 'RasPiAutomation | Source-Diff ' + (Escape-Html $OldTag) + ' zu ' + (Escape-Html $NewTag)).Replace('T1010 zu T1011 / 25.10.2026', (Escape-Html $OldTag) + ' zu ' + (Escape-Html $NewTag) + ' / ' + $reportDate).Replace('Stand 25.10.2026', 'Stand ' + $reportDate)
-    $rendered = $rendered.Replace('Audio-Arbeitsauftrag im neuen Tag; vorgelegter Abnahmebericht','dateibezogene Commit-Nachrichten; optional angegebene Referenzdateien').Replace('Git-Tags','Git-Staenden').Replace('Tag-Blobs','Git-Blobs')
+    $rendered = $rendered.Replace('Audio-Arbeitsauftrag im neuen Tag; vorgelegter Abnahmebericht','dateibezogene Commit-Nachrichten; optional angegebene Referenzdateien').Replace('Git-Tag-Vergleich','Git-Stand-Vergleich').Replace('aus den Tag-Blobs','aus den Git-Objekten der gewaehlten Revisionen').Replace('exakte Git-Tag-Blobs und Diff','exakte Git-Objekte der angegebenen Revisionen und deren Diff').Replace('Git-Tags','Git-Staenden').Replace('Tag-Blobs','Git-Blobs')
+    if ($WorkingTree) {
+        $rendered = $rendered.Replace('<strong>Neu:</strong> WORKTREE', '<strong>Neu:</strong> aktueller Arbeitsbaum')
+        $rendered = $rendered.Replace('zwischen den genannten Git-Staenden', 'vom Basis-Commit ' + $oldCommit + ' bis zum aktuellen Arbeitsbaum')
+        $rendered = $rendered.Replace('Commit-Nachrichten und automatisch gefundene Referenzstellen sind Kontext fuer die fachliche Beschreibung, keine automatisch bestaetigte Ursache oder Abnahme.', 'Der Report vergleicht den Basis-Commit mit dem lokalen Arbeitsbaum einschliesslich untracked Source-Dateien. Gestagte und ungestagte Aenderungen sind enthalten; ignorierte Dateien und Nicht-Source-Dateien sind ausgeschlossen.')
+        $rendered = $rendered.Replace('dateibezogene Commit-Nachrichten; optional angegebene Referenzdateien', 'Arbeitsbaum-Diff gegen den letzten Commit; optionale Referenzdateien')
+    }
     $escapedProject = Escape-Html $projectName
     $rendered = $rendered.Replace('<title>RasPiAutomation |', '<title>' + $escapedProject + ' |').Replace('<aside><strong>RasPiAutomation</strong>', '<aside><strong>' + $escapedProject + '</strong>').Replace('<h1>RasPiAutomation<br>', '<h1>' + $escapedProject + '<br>')
     $rendered = $rendered.Replace('C-Quelltexte und Header (*.c, *.h)', 'Quelltexte (' + $scopeLabel + ')').Replace('C-Quelltexte und Header', 'Quelltexte (' + $scopeLabel + ')').Replace('*.c und *.h', $scopeLabel)
@@ -533,7 +573,7 @@ $links = @([regex]::Matches($html.ToString(), 'href="#([^"]+)"') | ForEach-Objec
 if (@($ids | Group-Object | Where-Object Count -gt 1).Count -ne 0) { throw 'Duplicate HTML IDs' }
 foreach ($link in $links) { if ($link -notin $ids) { throw "Broken internal link: $link" } }
 if ($report.SelectNodes('file/hunk').Count -ne $hunkTotal) { throw 'Hunk coverage mismatch' }
-foreach ($file in $report.SelectNodes('file')) { if ([IO.Path]::GetExtension($file.path) -notin $extensions) { throw "Non-source file in report: $($file.path)" } }
+foreach ($file in $report.SelectNodes('file')) { if ($file.path -notmatch $extensionPattern) { throw "Non-source file in report: $($file.path)" } }
 Write-Output "HTML: $htmlPath"
 Write-Output "XML:  $xmlPath"
 Write-Output "Validated: $fileIndex files; $hunkTotal markers with return links; +$addedTotal / -$deletedTotal lines; $($links.Count) internal links."
