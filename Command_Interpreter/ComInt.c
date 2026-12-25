@@ -307,7 +307,7 @@ unsigned char CIsequencer(unsigned char index)
 				result |= IR_SequenceOut(11); // switch on/ off backup recorder
 			}
 		break;
-		case CI_SHUTDOWN:  //15 switch Beamer, HDMI switch, Backuprecorder off and shut down Raspberry Pi
+		case CI_SHUTDOWN:  //15 switch Beamer, HDMI switch, Backuprecorder off and prepare Raspberry Pi shutdown
 			result |= IR_init();
 			result |= IR_SequenceOut(9);  // switch off Beamer
 			result |= IR_SequenceOut(9);  // switch off Beamer twice necessary
@@ -317,8 +317,10 @@ unsigned char CIsequencer(unsigned char index)
 			PC_shutdown();
 			IR_shutdown();                // switch off IR output
 			ZoomControl_shutdown();        // switch off PWM
-			//system("sudo shutdown -h now"); moved to shell script
-			result = 99;
+			if(result != CI_SUCCESS)
+			{
+				break;
+			}
 		break;
 		default:
 			if(index > 50)
